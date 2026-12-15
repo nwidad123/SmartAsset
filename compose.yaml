@@ -1,0 +1,75 @@
+name: smartasset
+services:
+  postgres-db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: smart_assets
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run Start-Local.ps1 first}
+      APP_PASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./database/local-role.sh:/docker-entrypoint-initdb.d/02-role.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$APP_PASSWORD psql -h 127.0.0.1 -U asset_app -d smart_assets -c 'SELECT owner_id FROM assets LIMIT 0' >/dev/null"]
+      interval: 3s
+      timeout: 4s
+      retries: 35
+  mail:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: 0.5
+    ports: ["127.0.0.1:8025:8025"]
+  app-processor:
+    build: .
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+      mail:
+        condition: service_started
+    ports: ["127.0.0.1:8090:8080"]
+    environment:
+      ENV_MODE: LOCAL
+      APP_URL: http://localhost:8090
+      DB_HOST: postgres-db
+      DB_NAME: smart_assets
+      DB_USER: asset_app
+      DB_PASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+      SMTP_HOST: mail
+      SMTP_PORT: 1025
+    volumes:
+      - ./tests:/opt/tests:ro
+      - shared-uploads:/data/uploads
+    healthcheck:
+      test: ["CMD","php","-r","exit(@file_get_contents('http://127.0.0.1:8080/login.php') === false ? 1 : 0);"]
+      interval: 4s
+      timeout: 5s
+      retries: 20
+  ai-worker:
+    build: .
+    command: ["php", "/var/worker/local.php"]
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    depends_on:
+      postgres-db:
+        condition: service_healthy
+    environment:
+      ENV_MODE: LOCAL
+      DB_HOST: postgres-db
+      DB_NAME: smart_assets
+      DB_USER: asset_app
+      DB_PASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+    volumes:
+      - shared-uploads:/data/uploads:ro
+volumes:
+  shared-uploads:
+  pgdata:

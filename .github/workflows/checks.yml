@@ -1,0 +1,65 @@
+name: Local account checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  accounts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Start fresh database and run account tests
+        shell: pwsh
+        run: ./scripts/Start-Local.ps1
+      - if: always()
+        run: docker compose down --volumes
+  deploy:
+    needs: accounts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.SMARTASSET_PROVIDER != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: smartasset-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT: project-79406c61-3574-48e6-817
+      REGION: us-central1
+      REPO: us-central1-docker.pkg.dev/project-79406c61-3574-48e6-817/smart-asset-repo
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build both images before authentication
+        run: |
+          docker build -t "$REPO/app-processor:$GITHUB_SHA" .
+          docker build -t "$REPO/ai-worker:$GITHUB_SHA" cloud/worker
+          docker run --rm -e ASSET_BUCKET=test -e GOOGLE_CLOUD_PROJECT=test "$REPO/ai-worker:$GITHUB_SHA" python -c 'import main'
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ env.PROJECT }}
+          workload_identity_provider: ${{ vars.SMARTASSET_PROVIDER }}
+          service_account: smartasset-deploy@project-79406c61-3574-48e6-817.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Publish images and update existing Cloud Run services
+        run: |
+          set -euo pipefail
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+          for svc in ai-worker app-processor; do
+            docker push "$REPO/$svc:$GITHUB_SHA"
+          done
+          for svc in ai-worker app-processor; do
+            gcloud run services update "$svc" --region="$REGION" --project="$PROJECT" --image="$REPO/$svc:$GITHUB_SHA" --quiet
+          done
+          url=$(gcloud run services describe app-processor --region="$REGION" --format='value(status.url)')
+          curl -fsS --retry 3 "$url/login.php" -o /tmp/login.html
+          grep -q csrf_token /tmp/login.html
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url/library.php")" = 302
